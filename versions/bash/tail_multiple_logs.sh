@@ -21,7 +21,13 @@ while getopts "n:s:g:eo::" opt; do
         g) grep_pattern="$OPTARG" ;;
         e) errors="true" ;;
         o) output_specified=true
-           if [ -n "$OPTARG" ] && [ "$OPTARG" != "--" ]; then output_file="$OPTARG"; fi ;;
+           if [ -n "$OPTARG" ] && [ "$OPTARG" != "--" ]; then
+               case "$OPTARG" in
+                   ~/*) output_file_path="${HOME}/${OPTARG#~/}" ;;
+                   ~)   output_file_path="${HOME}" ;;
+                   *)   output_file_path="$OPTARG" ;;
+               esac
+           fi ;;
         *) echo "Usage: $0 [-n namespace] [-s since] [-g grep_pattern] [-e] [-o [output_file]] <app1> <app2> ..."
            echo "Note: -s shows historical logs from the specified time to now; without -s, follows logs in real-time."
            echo "      -e filters for error-related logs (ERROR, WARN, Exception, failed, error)"
@@ -31,9 +37,13 @@ while getopts "n:s:g:eo::" opt; do
 done
 shift $((OPTIND-1))
 
-# Get script directory
-script_dir=$(cd "$(dirname "$0")" && pwd)
-output_file_path="${script_dir}/${output_file}"
+# Resolve output file path
+if [ "$output_specified" = false ]; then
+    script_dir=$(cd "$(dirname "$0")" && pwd)
+    output_file_path="${script_dir}/${output_file}"
+elif [ -z "$output_file_path" ]; then
+    output_file_path="${HOME}/tail_multiple_logs_data.log"
+fi
 # Temporary directory for per-stream status tracking
 status_dir=$(mktemp -d)
 
