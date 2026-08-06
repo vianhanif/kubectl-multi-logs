@@ -59,6 +59,9 @@ kubectl-multi-logs [-n namespace] [-s since] [-T timeout] [-g pattern] [-e] [-p]
 | `-g` | Filter lines — case-insensitive, `\|` for OR | none |
 | `-e` | Filter for `ERROR\|WARN\|Exception\|failed\|error` | off |
 | `-p` | Also collect logs from the previous container instance (before last restart) | off |
+| `-t`, `--trace` | Filter lines by OpenTelemetry trace ID (supports substring) | none |
+| `-f`, `--find` | Search for text and report trace IDs found on matching lines | none |
+| `--trace-prefix` | Prefix output lines with `[trace=<id>]` when trace ID is present | off |
 | `-o` | Output file name (`-o` alone uses default) | `tail_multiple_logs_data.log` |
 | `-verbose` | Show per-pod/container rows during progress (default: compact 3-bar view) | off |
 
@@ -78,6 +81,22 @@ kubectl get pods -o jsonpath='{.items[*].metadata.labels.app}' | tr ' ' '\n' | s
 - Last 30 minutes of logs, errors only:
   ```bash
   kubectl-multi-logs -s 30m -e agent-service
+  ```
+
+- Filter by OpenTelemetry trace ID:
+  ```bash
+  kubectl-multi-logs -t 4a9e8b7c9d0f1e2d agent-service
+  ```
+
+- Find matching text and list trace IDs:
+  ```bash
+  kubectl-multi-logs -f "APP-1234" agent-service
+  ```
+
+- Include trace prefix on output lines:
+  ```bash
+  kubectl-multi-logs --trace-prefix -t 4a9e8b7c9d0f1e2d agent-service
+  ```
   ```
 
 - Last 30 minutes, **including logs from before the last restart**:

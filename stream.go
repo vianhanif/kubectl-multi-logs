@@ -7,10 +7,18 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+var (
+	// traceIDKeyRegex finds inline trace IDs like "trace_id=..." or "trace-id:...".
+	traceIDKeyRegex = regexp.MustCompile(`(?i)\btrace[_-]?id\s*[:=]\s*([0-9a-fA-F]{16,64})\b`)
+	// traceIDJSONRegex finds JSON fields like "trace_id" or "traceId".
+	traceIDJSONRegex = regexp.MustCompile(`(?i)"(?:trace_id|traceId)"\s*:\s*"([0-9a-fA-F]{16,64})"`)
 )
 
 // streamConfig holds the shared, read-only parameters for every log stream.
@@ -23,6 +31,14 @@ type streamConfig struct {
 	mu            *sync.Mutex
 	streamTimeout time.Duration // 0 = unlimited; only applied in collect mode
 	previous      bool          // also collect logs from the previous container instance
+	// traceFilter is the user-provided trace ID string for --trace/-t.
+	traceFilter string
+	// findPattern is the user-provided search string for --find/-f.
+	findPattern string
+	// tracePrefix controls whether each output line is prefixed with the detected trace ID.
+	tracePrefix bool
+	// traceRegex is precompiled from traceFilter for efficient matching.
+	traceRegex *regexp.Regexp
 }
 
 // ─── Stream state ─────────────────────────────────────────────────────────────
@@ -39,6 +55,10 @@ type streamState struct {
 	launchedAt          time.Time // wall time when goroutine started
 	startedAt           time.Time // wall time when first log line received; zero if no lines
 	lastAt              time.Time // wall time when last log line received
+	// traceIDs accumulates unique trace IDs seen in this stream.
+	traceIDs map[string]struct{}
+	// findHitCount counts lines that matched --find criteria.
+	findHitCount int64
 }
 
 func (s *streamState) addLines(n int64)    { atomic.AddInt64(&s.count, n) }
@@ -119,6 +139,33 @@ func streamLogs(st *streamState, cfg streamConfig) {
 		if cfg.grepPattern != "" && !matchesPattern(cleanLine, cfg.grepPattern) {
 			continue
 		}
+
+		// OpenTelemetry trace ID support:
+		// - --trace filters on trace IDs.
+	// - --find collects trace IDs from query matches.
+		lineTraceIDs := extractTraceIDs(cleanLine)
+		if cfg.traceFilter != "" && !matchesTraceFilter(cfg, lineTraceIDs) {
+			continue
+		}
+
+		if matchesFindQuery(cleanLine, cfg.findPattern) {
+			for _, traceID := range lineTraceIDs {
+				st.traceIDs[traceID] = struct{}{}
+			}
+			atomic.AddInt64(&st.findHitCount, 1)
+		}
+
+		if len(lineTraceIDs) > 0 {
+			for _, traceID := range lineTraceIDs {
+				st.traceIDs[traceID] = struct{}{}
+			}
+		}
+
+		outPrefix := prefix
+		if cfg.tracePrefix && len(lineTraceIDs) > 0 {
+			outPrefix = fmt.Sprintf("[trace=%s] ", lineTraceIDs[0]) + prefix
+		}
+
 		if logTime.IsZero() {
 			logTime = time.Now()
 		}
@@ -127,7 +174,7 @@ func streamLogs(st *streamState, cfg streamConfig) {
 			firstLine = false
 		}
 		st.lastAt = logTime
-		out := prefix + cleanLine + "\n"
+		out := outPrefix + cleanLine + "\n"
 		cfg.mu.Lock()
 		cfg.outFile.WriteString(out) //nolint:errcheck
 		cfg.mu.Unlock()
@@ -192,6 +239,58 @@ func parseLogTimestamp(line string) (time.Time, string) {
 	return time.Time{}, line
 }
 
+// extractTraceIDs returns deduplicated trace IDs found in the log line.
+func extractTraceIDs(line string) []string {
+	ids := map[string]struct{}{}
+	for _, m := range traceIDKeyRegex.FindAllStringSubmatch(line, -1) {
+		if len(m) >= 2 {
+			id := strings.TrimSpace(m[1])
+			if id != "" {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	for _, m := range traceIDJSONRegex.FindAllStringSubmatch(line, -1) {
+		if len(m) >= 2 {
+			id := strings.TrimSpace(m[1])
+			if id != "" {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	result := make([]string, 0, len(ids))
+	for id := range ids {
+		result = append(result, id)
+	}
+	return result
+}
+
+// matchesTraceFilter returns true if at least one trace ID matches the user filter.
+func matchesTraceFilter(cfg streamConfig, traceIDs []string) bool {
+	if cfg.traceFilter == "" {
+		return true
+	}
+	for _, id := range traceIDs {
+		if cfg.traceRegex != nil {
+			if cfg.traceRegex.MatchString(id) {
+				return true
+			}
+		}
+		if strings.Contains(strings.ToLower(id), strings.ToLower(cfg.traceFilter)) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesFindQuery returns true when the line matches --find query (case-insensitive).
+func matchesFindQuery(line, query string) bool {
+	if query == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(line), strings.ToLower(query))
+}
+
 // launchStreams starts one goroutine per pod/container, preceded by a prep
 // spinner. Returns the stream list and the WaitGroup for callers to Wait on.
 func launchStreams(allPodContainers []podContainers, cfg streamConfig) ([]*streamState, *sync.WaitGroup) {
@@ -218,7 +317,7 @@ func launchStreams(allPodContainers []podContainers, cfg streamConfig) ([]*strea
 			// Previous-instance stream (launched first so its output is written
 			// to the file before the current stream catches up).
 			if cfg.previous {
-				pst := &streamState{app: pc.app, pod: pc.pod, container: container, isPrev: true}
+				pst := &streamState{app: pc.app, pod: pc.pod, container: container, isPrev: true, traceIDs: map[string]struct{}{}}
 				streams = append(streams, pst)
 				wg.Add(1)
 				go func(st *streamState) {
@@ -227,7 +326,7 @@ func launchStreams(allPodContainers []podContainers, cfg streamConfig) ([]*strea
 				}(pst)
 			}
 			// Current stream.
-			st := &streamState{app: pc.app, pod: pc.pod, container: container}
+			st := &streamState{app: pc.app, pod: pc.pod, container: container, traceIDs: map[string]struct{}{}}
 			streams = append(streams, st)
 			wg.Add(1)
 			go func(st *streamState) {

@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -55,6 +56,9 @@ func main() {
 		namespace     = flag.String("n", "", "Kubernetes namespace")
 		since         = flag.String("s", "", "Show logs since (e.g. 10m, 1h)")
 		grepPattern   = flag.String("g", "", "Filter log lines (case-insensitive, supports | for multiple patterns)")
+		traceFilter   = flag.String("t", "", "Filter logs by OpenTelemetry trace ID (supports substring)")
+		findPattern   = flag.String("f", "", "Find lines containing text and extract OpenTelemetry trace IDs")
+		tracePrefix   = flag.Bool("trace-prefix", false, "Prefix each output line with [trace=<id>] when trace ID is found")
 		errorsOnly    = flag.Bool("e", false, "Filter for ERROR/WARN/Exception/failed/error")
 		previous      = flag.Bool("p", false, "Also collect logs from previous container instances (before last restart)")
 		outputFile    = flag.String("o", defaultOutputFile, "Output file name (-o alone uses the default)")
@@ -62,7 +66,7 @@ func main() {
 		verbose       = flag.Bool("verbose", false, "Show per-item detail during progress (pod names, containers, stream results)")
 	)
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s [-n namespace] [-s since] [-T timeout] [-g pattern] [-e] [-p] [-o [output_file]] <app1> <app2> ...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Usage: %s [-n namespace] [-s since] [-T timeout] [-g pattern] [-t trace] [-f find] [--trace-prefix] [-e] [-p] [-o [output_file]] <app1> <app2> ...\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -74,6 +78,13 @@ func main() {
 	}
 
 	pattern := buildPattern(*grepPattern, *errorsOnly)
+
+	var traceRegex *regexp.Regexp
+	if *traceFilter != "" {
+		// Build case-insensitive trace filter regex that matches substring of trace IDs.
+		escaped := regexp.QuoteMeta(strings.TrimSpace(*traceFilter))
+		traceRegex = regexp.MustCompile("(?i)" + escaped)
+	}
 
 	scriptDir, _ := filepath.Abs(filepath.Dir(os.Args[0]))
 	outPath := filepath.Join(scriptDir, *outputFile)
@@ -170,6 +181,10 @@ func main() {
 		mu:            &fileMu,
 		streamTimeout: *streamTimeout,
 		previous:      *previous,
+		traceFilter:   *traceFilter,
+		findPattern:   *findPattern,
+		tracePrefix:   *tracePrefix,
+		traceRegex:    traceRegex,
 	}
 
 	if *verbose {
